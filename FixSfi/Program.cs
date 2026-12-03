@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 
 namespace FixSfi;
 
@@ -12,13 +13,36 @@ internal static class Program
     /// Entry point.
     /// </summary>
     /// <param name="args">
-    /// Optional directory path plus mode flags.
-    /// Default mode is dry-run ("what-if"); use <c>--apply</c> to write changes.
+    /// Optional directory path. A folder dropped on the executable in Windows Explorer
+    /// arrives here as that path.
     /// </param>
     /// <returns>
     /// Exit code 0 for success, 1 when validation errors are found, 2 for invalid arguments.
     /// </returns>
     public static int Main(string[] args)
+    {
+        // Windows Explorer opens a new console window for the tool and closes it as soon
+        // as the tool exits, so check this before running and pause at the end.
+        var ownsConsoleWindow = OwnsConsoleWindow();
+
+        var exitCode = Run(args);
+
+        if (ownsConsoleWindow)
+        {
+            Console.WriteLine();
+            Console.Write("Press any key to close this window...");
+            Console.ReadKey(intercept: true);
+        }
+
+        return exitCode;
+    }
+
+    /// <summary>
+    /// Runs the tool.
+    /// </summary>
+    /// <param name="args">Raw arguments passed to the process.</param>
+    /// <returns>Exit code, see <see cref="Main"/>.</returns>
+    private static int Run(string[] args)
     {
         var parseResult = TryParseArguments(args);
         if (!parseResult.Success)
@@ -43,8 +67,6 @@ internal static class Program
 
         var targetPath = ResolveCanonicalPath(requestedPath);
 
-        var modeText = parseResult.Apply ? "APPLY" : "WHAT-IF";
-        Console.WriteLine($"Mode: {modeText}");
         Console.WriteLine($"Target path: {targetPath}");
         if (!string.Equals(targetPath, requestedPath, StringComparison.Ordinal))
         {
@@ -66,11 +88,12 @@ internal static class Program
 
         var updatedCount = 0;
         var unchangedCount = 0;
+        var warningCount = 0;
         var errorCount = 0;
 
         foreach (var sfiFile in sfiFiles)
         {
-            var result = ProcessSfiFile(sfiFile, parseResult.Apply);
+            var result = ProcessSfiFile(sfiFile);
 
             if (!string.IsNullOrWhiteSpace(result.ParseError))
             {
@@ -82,8 +105,7 @@ internal static class Program
 
             if (result.WouldChange)
             {
-                var actionText = parseResult.Apply ? "UPDATED" : "FIX";
-                Console.WriteLine($"[{actionText}] {sfiFile}");
+                Console.WriteLine($"[UPDATED] {sfiFile}");
                 Console.WriteLine($"          .ds entries: {result.CurrentEntryCount} -> {result.DesiredEntryCount}");
                 Console.WriteLine($"          backup file: {result.BackupPath}");
                 updatedCount++;
@@ -92,6 +114,13 @@ internal static class Program
             {
                 Console.WriteLine($"[OK] {sfiFile}");
                 unchangedCount++;
+            }
+
+            foreach (var warning in result.Warnings)
+            {
+                Console.WriteLine($"[WARNING] {sfiFile}");
+                Console.WriteLine($"          {warning}");
+                warningCount++;
             }
 
             foreach (var fileError in result.FileErrors)
@@ -103,9 +132,40 @@ internal static class Program
         }
 
         Console.WriteLine();
-        Console.WriteLine($"Summary: changed={updatedCount}, unchanged={unchangedCount}, errors={errorCount}");
+        Console.WriteLine(
+            $"Summary: changed={updatedCount}, unchanged={unchangedCount}, warnings={warningCount}, errors={errorCount}");
         return errorCount > 0 ? 1 : 0;
     }
+
+    /// <summary>
+    /// Returns true when this process is the only one attached to its console. That is the
+    /// case when the tool was started from Windows Explorer (double-click or a folder dropped
+    /// on the executable), and not when it was started from a command prompt or script.
+    /// </summary>
+    /// <returns>True when the console window closes as soon as the tool exits.</returns>
+    private static bool OwnsConsoleWindow()
+    {
+        if (!OperatingSystem.IsWindows() || Console.IsInputRedirected)
+        {
+            return false;
+        }
+
+        try
+        {
+            var processIds = new uint[2];
+            return GetConsoleProcessList(processIds, (uint)processIds.Length) == 1;
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Windows API: lists the processes attached to the current console.
+    /// </summary>
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetConsoleProcessList(uint[] processList, uint processCount);
 
     /// <summary>
     /// Resolves a directory path to its real on-disk location by expanding every
@@ -153,11 +213,8 @@ internal static class Program
     /// Processes one .sfi file.
     /// </summary>
     /// <param name="sfiPath">Absolute or relative path to the .sfi file.</param>
-    /// <param name="apply">
-    /// True to perform changes on disk; false for dry-run output only.
-    /// </param>
     /// <returns>Structured result including change detection and validation errors.</returns>
-    private static ProcessResult ProcessSfiFile(string sfiPath, bool apply)
+    private static ProcessResult ProcessSfiFile(string sfiPath)
     {
         var text = File.ReadAllText(sfiPath);
         var newLine = DetectLineEnding(text);
@@ -201,7 +258,19 @@ internal static class Program
             BackupPath = BuildBackupPath(sfiPath)
         };
 
-        if (wouldChange && apply)
+        // The paths in the .sfi usually come from another machine (often Linux), so only the
+        // file name is checked, in the folder of the .sfi. A referenced file that is not here
+        // is left out of the rewritten .sfi.
+        foreach (var entry in currentDsEntries)
+        {
+            var fileName = GetFileNameFromAnyPath(entry);
+            if (fileName.Length == 0 || !File.Exists(Path.Combine(directory, fileName)))
+            {
+                result.Warnings.Add($"Referenced .ds file not found in this folder: {entry.Trim()}");
+            }
+        }
+
+        if (wouldChange)
         {
             var updatedLines = new List<string>(2 + desiredDsEntries.Count)
             {
@@ -215,8 +284,7 @@ internal static class Program
             File.WriteAllText(sfiPath, updatedText);
         }
 
-        var entriesToValidate = wouldChange ? desiredDsEntries : currentDsEntries;
-        foreach (var entry in entriesToValidate)
+        foreach (var entry in desiredDsEntries)
         {
             if (!File.Exists(entry))
             {
@@ -232,6 +300,19 @@ internal static class Program
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Returns the file name part of a path written on any platform, so both
+    /// <c>/vmds/gis.ds</c> and <c>C:\vmds\gis.ds</c> give <c>gis.ds</c>.
+    /// </summary>
+    /// <param name="path">Path as written in the .sfi file.</param>
+    /// <returns>File name, or an empty string when there is none.</returns>
+    private static string GetFileNameFromAnyPath(string path)
+    {
+        var trimmed = path.Trim();
+        var lastSeparator = trimmed.LastIndexOfAny(['/', '\\']);
+        return trimmed[(lastSeparator + 1)..];
     }
 
     /// <summary>
@@ -355,10 +436,12 @@ internal static class Program
     private static ParseResult TryParseArguments(string[] args)
     {
         var result = new ParseResult { Success = true };
-        var explicitWhatIf = false;
 
-        foreach (var arg in args)
+        foreach (var rawArg in args)
         {
+            // Windows passes a dropped drive root as "D:\" in quotes, which arrives as D:"
+            var arg = rawArg.Trim('"');
+
             if (string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase))
             {
@@ -366,16 +449,20 @@ internal static class Program
                 return result;
             }
 
+            // Old mode flag: the tool now always writes, so --apply changes nothing.
             if (string.Equals(arg, "--apply", StringComparison.OrdinalIgnoreCase))
             {
-                result.Apply = true;
                 continue;
             }
 
+            // Old dry-run flag: stop, so a user who asks for a dry run gets no changes.
             if (string.Equals(arg, "--what-if", StringComparison.OrdinalIgnoreCase))
             {
-                explicitWhatIf = true;
-                continue;
+                result.Success = false;
+                result.ErrorMessage =
+                    "Warning: --what-if is no longer supported. FixSfi now always writes its changes " +
+                    "(and keeps a backup of each changed .sfi). Nothing was changed.";
+                return result;
             }
 
             if (arg.StartsWith("-", StringComparison.Ordinal))
@@ -393,13 +480,6 @@ internal static class Program
             }
 
             result.TargetPath = arg;
-        }
-
-        if (result.Apply && explicitWhatIf)
-        {
-            result.Success = false;
-            result.ErrorMessage = "Use either --apply or --what-if, not both.";
-            return result;
         }
 
         return result;
@@ -472,12 +552,11 @@ internal static class Program
     private static void PrintUsage()
     {
         Console.WriteLine("Usage:");
-        Console.WriteLine("  fixsfi [path] [--what-if]");
-        Console.WriteLine("  fixsfi [path] --apply");
+        Console.WriteLine("  fixsfi [path]");
         Console.WriteLine();
-        Console.WriteLine("Defaults:");
-        Console.WriteLine("  path      Current directory");
-        Console.WriteLine("  mode      --what-if (dry-run)");
+        Console.WriteLine("  path      Folder to scan for .sfi files. Default: current directory.");
+        Console.WriteLine();
+        Console.WriteLine("On Windows you can also drop a folder on fixsfi.exe in Explorer.");
     }
 
     /// <summary>
@@ -504,11 +583,6 @@ internal static class Program
         /// Optional target directory to scan.
         /// </summary>
         public string? TargetPath { get; set; }
-
-        /// <summary>
-        /// True when running in write mode.
-        /// </summary>
-        public bool Apply { get; set; }
     }
 
     /// <summary>
@@ -540,6 +614,11 @@ internal static class Program
         /// Parse error when the .sfi does not have the required structure.
         /// </summary>
         public string? ParseError { get; set; }
+
+        /// <summary>
+        /// Warnings for .ds files referenced in the .sfi that are not in its folder.
+        /// </summary>
+        public List<string> Warnings { get; } = new();
 
         /// <summary>
         /// Validation errors for missing/empty .ds files.

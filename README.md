@@ -26,24 +26,21 @@ A Smallworld VMDS Super File Index file is expected to contain:
     - `<baseName>.ds`
     - numbered suffixes (`-1`, `-2`, `_1`, `_2`, ...)
     - fallback lexical order
-- If changes are needed and `--apply` is used:
+- Warns for each `.ds` file listed in the `.sfi` that is not in the same directory.
+  Only the file name is checked, because the listed paths usually come from another
+  machine (often Linux). Such a file is left out of the updated `.sfi`.
+- If changes are needed:
   - Renames original file to `<name>.<yyyyMMddHHmmss>.sfi`
   - Writes updated `.sfi`
-- Validates `.ds` files referenced by the effective output:
+- Validates the `.ds` files in the updated `.sfi`:
   - file exists
   - file size > 0 bytes
 
 ## Usage
 
 ```bash
-# Dry-run (default)
+# Fix all .sfi files in a folder and its subfolders
 dotnet run --project FixSfi -- [path]
-
-# Explicit dry-run
-dotnet run --project FixSfi -- [path] --what-if
-
-# Apply changes
-dotnet run --project FixSfi -- [path] --apply
 
 # Help
 dotnet run --project FixSfi -- --help
@@ -52,13 +49,18 @@ dotnet run --project FixSfi -- --help
 Defaults:
 
 - `path`: current directory
-- mode: dry-run (`--what-if`)
+
+There is no dry-run mode. The old `--apply` option is ignored. The old `--what-if` option
+shows a warning and stops without changing anything.
+
+On Windows you can also drop a folder on `FixSfi.exe` in Explorer. The window stays open
+until you press a key, so you can read the result.
 
 ## Output Codes
 
-- `0`: success (no validation errors)
+- `0`: success (no validation errors; warnings do not count)
 - `1`: completed, but one or more `.ds` validation errors were found
-- `2`: invalid CLI arguments or invalid target path
+- `2`: invalid CLI arguments (including `--what-if`) or invalid target path
 
 ## Build
 
@@ -101,7 +103,7 @@ When triggered by a published GitHub Release, those archives are attached to the
 
 ## Best Practices
 
-1. Keep `--what-if` as the first step in operations runbooks.
+1. The tool writes changes straight away; it keeps the original `.sfi` as a timestamped backup.
 2. Commit only source; do not commit built binaries to git.
 3. Use GitHub Releases as the binary distribution channel.
 4. Keep release notes focused on behavior changes and operational impact.
