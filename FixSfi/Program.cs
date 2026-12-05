@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace FixSfi;
 
@@ -17,7 +18,7 @@ internal static class Program
     /// arrives here as that path.
     /// </param>
     /// <returns>
-    /// Exit code 0 for success, 1 when validation errors are found, 2 for invalid arguments.
+    /// Exit code 0 for success, 1 when errors were found, 2 for invalid arguments.
     /// </returns>
     public static int Main(string[] args)
     {
@@ -25,21 +26,41 @@ internal static class Program
         // as the tool exits, so check this before running and pause at the end.
         var ownsConsoleWindow = OwnsConsoleWindow();
 
-        var removedReport = new List<string>();
-        var exitCode = Run(args, removedReport);
+        // Everything written to the console also goes to a log file, so the result can be
+        // read after the window has closed.
+        var logBuffer = new StringWriter(CultureInfo.InvariantCulture);
+        var originalOut = Console.Out;
+        var originalError = Console.Error;
+        Console.SetOut(new TeeTextWriter(originalOut, logBuffer));
+        Console.SetError(new TeeTextWriter(originalError, logBuffer));
+
+        string? logPath = null;
+        int exitCode;
+        try
+        {
+            exitCode = Run(args, path => logPath = path);
+        }
+        catch (Exception exception)
+        {
+            // Never end without a log or without the pause, whatever went wrong.
+            Console.WriteLine();
+            Console.WriteLine($"[ERROR] Unexpected error, the run was stopped: {exception}");
+            exitCode = 1;
+        }
+        finally
+        {
+            Console.SetOut(originalOut);
+            Console.SetError(originalError);
+        }
+
+        if (logPath is not null)
+        {
+            WriteLogFile(logPath, logBuffer.ToString());
+        }
 
         if (ownsConsoleWindow)
         {
-            // Started from Explorer: the log is easy to miss, so also show removed entries
-            // in a message box.
-            if (removedReport.Count > 0)
-            {
-                ShowRemovedEntriesPopup(removedReport);
-            }
-
-            Console.WriteLine();
-            Console.Write("Press any key to close this window...");
-            Console.ReadKey(intercept: true);
+            PauseBeforeClosing();
         }
 
         return exitCode;
@@ -49,11 +70,12 @@ internal static class Program
     /// Runs the tool.
     /// </summary>
     /// <param name="args">Raw arguments passed to the process.</param>
-    /// <param name="removedReport">
-    /// Receives one line per .sfi entry that was removed, as "&lt;sfi&gt;: &lt;entry&gt; (&lt;reason&gt;)".
+    /// <param name="setLogPath">
+    /// Called with the log file path once a folder is about to be scanned. No log file is
+    /// written for help output or invalid arguments, because nothing is changed then.
     /// </param>
     /// <returns>Exit code, see <see cref="Main"/>.</returns>
-    private static int Run(string[] args, List<string> removedReport)
+    private static int Run(string[] args, Action<string> setLogPath)
     {
         var parseResult = TryParseArguments(args);
         if (!parseResult.Success)
@@ -77,6 +99,8 @@ internal static class Program
         }
 
         var targetPath = ResolveCanonicalPath(requestedPath);
+        var logPath = BuildLogPath(targetPath);
+        setLogPath(logPath);
 
         Console.WriteLine($"Target path: {targetPath}");
         if (!string.Equals(targetPath, requestedPath, StringComparison.Ordinal))
@@ -84,8 +108,17 @@ internal static class Program
             Console.WriteLine($"Resolved from: {requestedPath}");
         }
 
+        Console.WriteLine($"Log file: {logPath}");
+
+        // Skip folders that cannot be read (for example System Volume Information on a
+        // drive root) instead of stopping the whole run.
         var sfiFiles = Directory
-            .EnumerateFiles(targetPath, "*.sfi", SearchOption.AllDirectories)
+            .EnumerateFiles(targetPath, "*.sfi", new EnumerationOptions
+            {
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true,
+                AttributesToSkip = 0
+            })
             .Where(path => !IsBackupSfi(path))
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -102,10 +135,19 @@ internal static class Program
         var caseFixCount = 0;
         var warningCount = 0;
         var errorCount = 0;
+        var removedReport = new List<string>();
 
         foreach (var sfiFile in sfiFiles)
         {
-            var result = ProcessSfiFile(sfiFile);
+            ProcessResult result;
+            try
+            {
+                result = ProcessSfiFile(sfiFile);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                result = new ProcessResult { ParseError = $"Not changed: could not read: {exception.Message}" };
+            }
 
             if (!string.IsNullOrWhiteSpace(result.ParseError))
             {
@@ -172,38 +214,84 @@ internal static class Program
     }
 
     /// <summary>
-    /// Shows the removed .sfi entries in a Windows message box.
+    /// Builds a unique log file path in the target folder:
+    /// fixsfi.&lt;yyyyMMddHHmmss&gt;.log
     /// </summary>
-    /// <param name="removedReport">Lines as collected by <see cref="Run"/>.</param>
-    private static void ShowRemovedEntriesPopup(List<string> removedReport)
+    /// <param name="targetPath">Folder that is scanned.</param>
+    /// <returns>Log file path that does not currently exist.</returns>
+    private static string BuildLogPath(string targetPath)
     {
-        const int maxLines = 15;
-        var text = $"{removedReport.Count} .ds entries were removed from .sfi files.\n" +
-                   "The original .sfi files are kept as backups.\n\n" +
-                   string.Join("\n", removedReport.Take(maxLines));
-        if (removedReport.Count > maxLines)
+        var timestamp = DateTime.Now.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture);
+        var candidate = Path.Combine(targetPath, $"fixsfi.{timestamp}.log");
+        var suffix = 1;
+
+        while (File.Exists(candidate))
         {
-            text += $"\n... and {removedReport.Count - maxLines} more, see the console window.";
+            candidate = Path.Combine(targetPath, $"fixsfi.{timestamp}_{suffix}.log");
+            suffix++;
         }
 
+        return candidate;
+    }
+
+    /// <summary>
+    /// Writes the log file. When the target folder cannot be written, the log goes to the
+    /// temp folder instead, and the console says where.
+    /// </summary>
+    /// <param name="logPath">Preferred log file path.</param>
+    /// <param name="content">Everything that was written to the console.</param>
+    private static void WriteLogFile(string logPath, string content)
+    {
         try
         {
-            MessageBoxW(IntPtr.Zero, text, "FixSfi - entries removed", MbOk | MbIconWarning);
+            File.WriteAllText(logPath, content);
+            return;
         }
-        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            // No message box available; the list is already at the end of the log.
+            var fallbackPath = Path.Combine(Path.GetTempPath(), Path.GetFileName(logPath));
+            try
+            {
+                File.WriteAllText(fallbackPath, content);
+                Console.WriteLine($"Could not write {logPath} ({exception.Message}); log written to {fallbackPath}");
+            }
+            catch (Exception fallbackException) when (fallbackException is IOException or UnauthorizedAccessException)
+            {
+                Console.WriteLine($"Could not write the log file: {exception.Message}");
+            }
         }
     }
 
-    private const uint MbOk = 0x00000000;
-    private const uint MbIconWarning = 0x00000030;
-
     /// <summary>
-    /// Windows API: shows a message box.
+    /// Keeps the console window open until a key is pressed, so the result can be read.
+    /// Closes by itself after a while, so a run in a hidden console (for example a scheduled
+    /// task) does not wait forever; the log file still has the result.
     /// </summary>
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+    private static void PauseBeforeClosing()
+    {
+        var timeout = TimeSpan.FromMinutes(10);
+        Console.WriteLine();
+        Console.Write($"Press any key to close this window (it closes by itself after {timeout.TotalMinutes:0} minutes)...");
+
+        var deadline = DateTime.UtcNow + timeout;
+        try
+        {
+            while (DateTime.UtcNow < deadline)
+            {
+                if (Console.KeyAvailable)
+                {
+                    Console.ReadKey(intercept: true);
+                    return;
+                }
+
+                Thread.Sleep(100);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // No keyboard to read from: just close.
+        }
+    }
 
     /// <summary>
     /// Returns true when this process is the only one attached to its console. That is the
@@ -284,7 +372,7 @@ internal static class Program
     /// <returns>Structured result including change detection and validation errors.</returns>
     private static ProcessResult ProcessSfiFile(string sfiPath)
     {
-        var text = File.ReadAllText(sfiPath);
+        var (text, encoding) = ReadSfiText(sfiPath);
         var newLine = DetectLineEnding(text);
 
         var rawLines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
@@ -310,16 +398,28 @@ internal static class Program
 
         var directory = Path.GetDirectoryName(sfiPath) ?? ".";
         var baseName = Path.GetFileNameWithoutExtension(sfiPath);
-        // Match the base name without regard to case, so Windows and Linux find the same
-        // files and no .ds file is left out only because its name is cased differently.
-        var desiredDsEntries = Directory
-            .EnumerateFiles(
-                directory,
-                $"{baseName}*.ds",
-                new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive })
+
+        var folderFiles = Directory
+            .EnumerateFiles(directory, "*", new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = 0 })
             .Select(Path.GetFullPath)
             .ToList();
+
+        // Only <base>.ds and numbered <base>-N.ds / <base>_N.ds belong to this .sfi; a file
+        // such as gis_ace.ds belongs to gis_ace.sfi, not to gis.sfi. The base name is matched
+        // without regard to case, so Windows and Linux find the same files.
+        var desiredDsEntries = folderFiles
+            .Where(path => IsOwnDsFile(Path.GetFileName(path), baseName))
+            .ToList();
         desiredDsEntries.Sort((left, right) => CompareDsPaths(left, right, baseName));
+
+        if (desiredDsEntries.Count == 0)
+        {
+            return new ProcessResult
+            {
+                ParseError = $"Not changed: no {baseName}.ds, {baseName}-N.ds or {baseName}_N.ds file in this " +
+                             "folder, so the .sfi would have no entries."
+            };
+        }
 
         var wouldChange = !currentDsEntries.SequenceEqual(desiredDsEntries, StringComparer.Ordinal);
 
@@ -335,34 +435,39 @@ internal static class Program
         // file name of each entry is compared, case-sensitively, with the files in the folder
         // of the .sfi. Every entry that will not be in the rewritten .sfi is reported.
         var desiredFileNames = desiredDsEntries.Select(Path.GetFileName).OfType<string>().ToList();
-        var folderFileNames = Directory
-            .EnumerateFiles(directory)
-            .Select(Path.GetFileName)
-            .OfType<string>()
-            .ToList();
+        var folderFileNames = folderFiles.Select(Path.GetFileName).OfType<string>().ToList();
+        var claimedFileNames = new HashSet<string>(StringComparer.Ordinal);
 
         foreach (var entry in currentDsEntries)
         {
             var listedName = GetFileNameFromAnyPath(entry);
-            if (desiredFileNames.Contains(listedName, StringComparer.Ordinal))
+
+            var matchedName = desiredFileNames.FirstOrDefault(
+                                  name => string.Equals(name, listedName, StringComparison.Ordinal))
+                              ?? desiredFileNames.FirstOrDefault(
+                                  name => string.Equals(name, listedName, StringComparison.OrdinalIgnoreCase));
+
+            if (matchedName is null)
             {
+                var inFolder = folderFileNames.Any(
+                    name => string.Equals(name, listedName, StringComparison.OrdinalIgnoreCase));
+                var reason = inFolder
+                    ? $"the file is here, but it is not {baseName}.ds, {baseName}-N.ds or {baseName}_N.ds"
+                    : "the file is not in this folder";
+                result.RemovedEntries.Add($"{entry.Trim()} ({reason})");
                 continue;
             }
 
-            var differentCase = desiredFileNames.FirstOrDefault(
-                name => string.Equals(name, listedName, StringComparison.OrdinalIgnoreCase));
-            if (differentCase is not null)
+            if (!claimedFileNames.Add(matchedName))
             {
-                result.CaseFixes.Add($"{listedName} -> {differentCase}");
+                result.RemovedEntries.Add($"{entry.Trim()} (duplicate: {matchedName} is already listed)");
                 continue;
             }
 
-            var inFolder = folderFileNames.Any(
-                name => string.Equals(name, listedName, StringComparison.OrdinalIgnoreCase));
-            var reason = inFolder
-                ? $"the file is here, but its name does not match {baseName}*.ds"
-                : "the file is not in this folder";
-            result.RemovedEntries.Add($"{entry.Trim()} ({reason})");
+            if (!string.Equals(matchedName, listedName, StringComparison.Ordinal))
+            {
+                result.CaseFixes.Add($"{listedName} -> {matchedName}");
+            }
         }
 
         if (wouldChange)
@@ -374,6 +479,22 @@ internal static class Program
             };
             updatedLines.AddRange(desiredDsEntries);
             var updatedText = string.Join(newLine, updatedLines) + newLine;
+
+            // Encode before touching anything, so a path that the file's encoding cannot hold
+            // leaves the .sfi as it is.
+            byte[] updatedBytes;
+            try
+            {
+                updatedBytes = [.. encoding.GetPreamble(), .. encoding.GetBytes(updatedText)];
+            }
+            catch (EncoderFallbackException exception)
+            {
+                return new ProcessResult
+                {
+                    ParseError = $"Not changed: a .ds path cannot be written in this file's encoding " +
+                                 $"({encoding.WebName}): {exception.Message}"
+                };
+            }
 
             // Never change an .sfi without a backup: write only once the original has been
             // renamed, and put the original back if writing fails.
@@ -391,12 +512,29 @@ internal static class Program
 
             try
             {
-                File.WriteAllText(sfiPath, updatedText);
+                File.WriteAllBytes(sfiPath, updatedBytes);
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
-                File.Delete(sfiPath);
-                File.Move(result.BackupPath, sfiPath);
+                try
+                {
+                    if (File.Exists(sfiPath))
+                    {
+                        File.Delete(sfiPath);
+                    }
+
+                    File.Move(result.BackupPath, sfiPath);
+                }
+                catch (Exception restoreException) when (restoreException is IOException or UnauthorizedAccessException)
+                {
+                    return new ProcessResult
+                    {
+                        ParseError = $"Could not write the updated file ({exception.Message}) and could not put " +
+                                     $"the original back ({restoreException.Message}). The original is kept as " +
+                                     $"{result.BackupPath}; rename it to {Path.GetFileName(sfiPath)} to restore it."
+                    };
+                }
+
                 return new ProcessResult
                 {
                     ParseError = $"Not changed: could not write the updated file: {exception.Message}"
@@ -406,20 +544,57 @@ internal static class Program
 
         foreach (var entry in desiredDsEntries)
         {
-            if (!File.Exists(entry))
-            {
-                result.FileErrors.Add($"Missing .ds file: {entry}");
-                continue;
-            }
-
-            var fileInfo = new FileInfo(entry);
-            if (fileInfo.Length <= 0)
+            if (new FileInfo(entry).Length <= 0)
             {
                 result.FileErrors.Add($"Empty .ds file (0 bytes): {entry}");
             }
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Returns true for the .ds files that belong to an .sfi: &lt;base&gt;.ds and the
+    /// numbered &lt;base&gt;-N.ds and &lt;base&gt;_N.ds, without regard to case.
+    /// </summary>
+    /// <param name="fileName">File name to test.</param>
+    /// <param name="baseName">Name of the .sfi without extension.</param>
+    /// <returns>True when the file belongs to the .sfi.</returns>
+    private static bool IsOwnDsFile(string? fileName, string baseName)
+    {
+        if (fileName is null || !fileName.EndsWith(".ds", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var stem = fileName[..^3];
+        return string.Equals(stem, baseName, StringComparison.OrdinalIgnoreCase) ||
+               TryParseDsSuffixNumber(stem, baseName).HasValue;
+    }
+
+    /// <summary>
+    /// Reads an .sfi so that writing it back gives the same bytes for the lines that are
+    /// kept: valid UTF-8 (with or without byte order mark) is read as UTF-8, anything else
+    /// as Latin-1, which maps every byte to one character and back.
+    /// </summary>
+    /// <param name="sfiPath">Path to the .sfi file.</param>
+    /// <returns>The text and the encoding to write it back with.</returns>
+    private static (string Text, Encoding Encoding) ReadSfiText(string sfiPath)
+    {
+        var bytes = File.ReadAllBytes(sfiPath);
+        var hasBom = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+
+        try
+        {
+            var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: hasBom, throwOnInvalidBytes: true);
+            return (utf8.GetString(bytes, hasBom ? 3 : 0, bytes.Length - (hasBom ? 3 : 0)), utf8);
+        }
+        catch (DecoderFallbackException)
+        {
+            var latin1 = Encoding.GetEncoding(
+                "iso-8859-1", EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+            return (latin1.GetString(bytes), latin1);
+        }
     }
 
     /// <summary>
@@ -515,7 +690,8 @@ internal static class Program
             return 1;
         }
 
-        return string.Compare(leftPath, rightPath, StringComparison.OrdinalIgnoreCase);
+        var ignoreCase = string.Compare(leftPath, rightPath, StringComparison.OrdinalIgnoreCase);
+        return ignoreCase != 0 ? ignoreCase : string.CompareOrdinal(leftPath, rightPath);
     }
 
     /// <summary>
@@ -682,9 +858,17 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  fixsfi [path]");
         Console.WriteLine();
-        Console.WriteLine("  path      Folder to scan for .sfi files. Default: current directory.");
+        Console.WriteLine("  path      Folder to scan for .sfi files, including all subfolders.");
+        Console.WriteLine("            Default: current directory.");
         Console.WriteLine();
-        Console.WriteLine("On Windows you can also drop a folder on fixsfi.exe in Explorer.");
+        Console.WriteLine("Changes are written straight away. Each changed .sfi is first renamed to");
+        Console.WriteLine("<name>.<yyyyMMddHHmmss>.sfi as a backup. Entries that are removed from an");
+        Console.WriteLine(".sfi are listed at the end. A log file fixsfi.<yyyyMMddHHmmss>.log is");
+        Console.WriteLine("written in the scanned folder.");
+        Console.WriteLine();
+        Console.WriteLine("Exit codes: 0 = done, 1 = done with errors, 2 = invalid arguments or path.");
+        Console.WriteLine();
+        Console.WriteLine("On Windows you can also drop a folder or drive on fixsfi.exe in Explorer.");
     }
 
     /// <summary>
@@ -758,5 +942,42 @@ internal static class Program
         /// Validation errors for missing/empty .ds files.
         /// </summary>
         public List<string> FileErrors { get; } = new();
+    }
+
+    /// <summary>
+    /// Text writer that writes everything to two writers: the console and the log buffer.
+    /// </summary>
+    private sealed class TeeTextWriter(TextWriter first, TextWriter second) : TextWriter
+    {
+        /// <inheritdoc />
+        public override Encoding Encoding => first.Encoding;
+
+        /// <inheritdoc />
+        public override void Write(char value)
+        {
+            first.Write(value);
+            second.Write(value);
+        }
+
+        /// <inheritdoc />
+        public override void Write(string? value)
+        {
+            first.Write(value);
+            second.Write(value);
+        }
+
+        /// <inheritdoc />
+        public override void WriteLine(string? value)
+        {
+            first.WriteLine(value);
+            second.WriteLine(value);
+        }
+
+        /// <inheritdoc />
+        public override void Flush()
+        {
+            first.Flush();
+            second.Flush();
+        }
     }
 }
