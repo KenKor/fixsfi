@@ -25,10 +25,18 @@ internal static class Program
         // as the tool exits, so check this before running and pause at the end.
         var ownsConsoleWindow = OwnsConsoleWindow();
 
-        var exitCode = Run(args);
+        var removedReport = new List<string>();
+        var exitCode = Run(args, removedReport);
 
         if (ownsConsoleWindow)
         {
+            // Started from Explorer: the log is easy to miss, so also show removed entries
+            // in a message box.
+            if (removedReport.Count > 0)
+            {
+                ShowRemovedEntriesPopup(removedReport);
+            }
+
             Console.WriteLine();
             Console.Write("Press any key to close this window...");
             Console.ReadKey(intercept: true);
@@ -41,8 +49,11 @@ internal static class Program
     /// Runs the tool.
     /// </summary>
     /// <param name="args">Raw arguments passed to the process.</param>
+    /// <param name="removedReport">
+    /// Receives one line per .sfi entry that was removed, as "&lt;sfi&gt;: &lt;entry&gt; (&lt;reason&gt;)".
+    /// </param>
     /// <returns>Exit code, see <see cref="Main"/>.</returns>
-    private static int Run(string[] args)
+    private static int Run(string[] args, List<string> removedReport)
     {
         var parseResult = TryParseArguments(args);
         if (!parseResult.Success)
@@ -88,6 +99,7 @@ internal static class Program
 
         var updatedCount = 0;
         var unchangedCount = 0;
+        var caseFixCount = 0;
         var warningCount = 0;
         var errorCount = 0;
 
@@ -116,10 +128,18 @@ internal static class Program
                 unchangedCount++;
             }
 
-            foreach (var warning in result.Warnings)
+            foreach (var caseFix in result.CaseFixes)
+            {
+                Console.WriteLine($"[CASE FIXED] {sfiFile}");
+                Console.WriteLine($"          {caseFix}");
+                caseFixCount++;
+            }
+
+            foreach (var removed in result.RemovedEntries)
             {
                 Console.WriteLine($"[WARNING] {sfiFile}");
-                Console.WriteLine($"          {warning}");
+                Console.WriteLine($"          Removed from .sfi: {removed}");
+                removedReport.Add($"{sfiFile}: {removed}");
                 warningCount++;
             }
 
@@ -133,9 +153,57 @@ internal static class Program
 
         Console.WriteLine();
         Console.WriteLine(
-            $"Summary: changed={updatedCount}, unchanged={unchangedCount}, warnings={warningCount}, errors={errorCount}");
+            $"Summary: changed={updatedCount}, unchanged={unchangedCount}, case fixes={caseFixCount}, " +
+            $"warnings={warningCount}, errors={errorCount}");
+
+        // Repeat the removed entries at the very end, so they are not lost in a long log.
+        if (removedReport.Count > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"WARNING: {removedReport.Count} .ds entr{(removedReport.Count == 1 ? "y was" : "ies were")} " +
+                              "removed from .sfi files. The original .sfi files are kept as backups.");
+            foreach (var line in removedReport)
+            {
+                Console.WriteLine($"  {line}");
+            }
+        }
+
         return errorCount > 0 ? 1 : 0;
     }
+
+    /// <summary>
+    /// Shows the removed .sfi entries in a Windows message box.
+    /// </summary>
+    /// <param name="removedReport">Lines as collected by <see cref="Run"/>.</param>
+    private static void ShowRemovedEntriesPopup(List<string> removedReport)
+    {
+        const int maxLines = 15;
+        var text = $"{removedReport.Count} .ds entries were removed from .sfi files.\n" +
+                   "The original .sfi files are kept as backups.\n\n" +
+                   string.Join("\n", removedReport.Take(maxLines));
+        if (removedReport.Count > maxLines)
+        {
+            text += $"\n... and {removedReport.Count - maxLines} more, see the console window.";
+        }
+
+        try
+        {
+            MessageBoxW(IntPtr.Zero, text, "FixSfi - entries removed", MbOk | MbIconWarning);
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
+        {
+            // No message box available; the list is already at the end of the log.
+        }
+    }
+
+    private const uint MbOk = 0x00000000;
+    private const uint MbIconWarning = 0x00000030;
+
+    /// <summary>
+    /// Windows API: shows a message box.
+    /// </summary>
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
 
     /// <summary>
     /// Returns true when this process is the only one attached to its console. That is the
@@ -242,8 +310,13 @@ internal static class Program
 
         var directory = Path.GetDirectoryName(sfiPath) ?? ".";
         var baseName = Path.GetFileNameWithoutExtension(sfiPath);
+        // Match the base name without regard to case, so Windows and Linux find the same
+        // files and no .ds file is left out only because its name is cased differently.
         var desiredDsEntries = Directory
-            .EnumerateFiles(directory, $"{baseName}*.ds", SearchOption.TopDirectoryOnly)
+            .EnumerateFiles(
+                directory,
+                $"{baseName}*.ds",
+                new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive })
             .Select(Path.GetFullPath)
             .ToList();
         desiredDsEntries.Sort((left, right) => CompareDsPaths(left, right, baseName));
@@ -259,15 +332,37 @@ internal static class Program
         };
 
         // The paths in the .sfi usually come from another machine (often Linux), so only the
-        // file name is checked, in the folder of the .sfi. A referenced file that is not here
-        // is left out of the rewritten .sfi.
+        // file name of each entry is compared, case-sensitively, with the files in the folder
+        // of the .sfi. Every entry that will not be in the rewritten .sfi is reported.
+        var desiredFileNames = desiredDsEntries.Select(Path.GetFileName).OfType<string>().ToList();
+        var folderFileNames = Directory
+            .EnumerateFiles(directory)
+            .Select(Path.GetFileName)
+            .OfType<string>()
+            .ToList();
+
         foreach (var entry in currentDsEntries)
         {
-            var fileName = GetFileNameFromAnyPath(entry);
-            if (fileName.Length == 0 || !File.Exists(Path.Combine(directory, fileName)))
+            var listedName = GetFileNameFromAnyPath(entry);
+            if (desiredFileNames.Contains(listedName, StringComparer.Ordinal))
             {
-                result.Warnings.Add($"Referenced .ds file not found in this folder: {entry.Trim()}");
+                continue;
             }
+
+            var differentCase = desiredFileNames.FirstOrDefault(
+                name => string.Equals(name, listedName, StringComparison.OrdinalIgnoreCase));
+            if (differentCase is not null)
+            {
+                result.CaseFixes.Add($"{listedName} -> {differentCase}");
+                continue;
+            }
+
+            var inFolder = folderFileNames.Any(
+                name => string.Equals(name, listedName, StringComparison.OrdinalIgnoreCase));
+            var reason = inFolder
+                ? $"the file is here, but its name does not match {baseName}*.ds"
+                : "the file is not in this folder";
+            result.RemovedEntries.Add($"{entry.Trim()} ({reason})");
         }
 
         if (wouldChange)
@@ -280,8 +375,33 @@ internal static class Program
             updatedLines.AddRange(desiredDsEntries);
             var updatedText = string.Join(newLine, updatedLines) + newLine;
 
-            File.Move(sfiPath, result.BackupPath);
-            File.WriteAllText(sfiPath, updatedText);
+            // Never change an .sfi without a backup: write only once the original has been
+            // renamed, and put the original back if writing fails.
+            try
+            {
+                File.Move(sfiPath, result.BackupPath);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return new ProcessResult
+                {
+                    ParseError = $"Not changed: could not create backup {result.BackupPath}: {exception.Message}"
+                };
+            }
+
+            try
+            {
+                File.WriteAllText(sfiPath, updatedText);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                File.Delete(sfiPath);
+                File.Move(result.BackupPath, sfiPath);
+                return new ProcessResult
+                {
+                    ParseError = $"Not changed: could not write the updated file: {exception.Message}"
+                };
+            }
         }
 
         foreach (var entry in desiredDsEntries)
@@ -441,6 +561,14 @@ internal static class Program
         {
             // Windows passes a dropped drive root as "D:\" in quotes, which arrives as D:"
             var arg = rawArg.Trim('"');
+
+            // A bare "D:" means the current folder on drive D, not its root; when it came
+            // from a dropped drive root, put the backslash back.
+            if (OperatingSystem.IsWindows() && rawArg.EndsWith('"') && arg.Length == 2 &&
+                char.IsAsciiLetter(arg[0]) && arg[1] == ':')
+            {
+                arg += "\\";
+            }
 
             if (string.Equals(arg, "--help", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(arg, "-h", StringComparison.OrdinalIgnoreCase))
@@ -616,9 +744,15 @@ internal static class Program
         public string? ParseError { get; set; }
 
         /// <summary>
-        /// Warnings for .ds files referenced in the .sfi that are not in its folder.
+        /// Entries of the .sfi that are not in the rewritten .sfi, each with the reason.
         /// </summary>
-        public List<string> Warnings { get; } = new();
+        public List<string> RemovedEntries { get; } = new();
+
+        /// <summary>
+        /// Entries whose file name was cased differently from the file on disk, as
+        /// "listed -> on disk". The rewritten .sfi uses the name on disk.
+        /// </summary>
+        public List<string> CaseFixes { get; } = new();
 
         /// <summary>
         /// Validation errors for missing/empty .ds files.
